@@ -1,0 +1,31 @@
+user pico001
+
+topic write tb/TBLS001/telemetry
+topic write tb/TBLS001/status
+topic read  tb/TBLS001/command
+topic write tb/TBLS001/ack
+topic read tb/TBLS00001/led/command
+topic write tb/TBLS00001/led/command
+topic write tb/TBLS00001/led/ack
+topic write tb/TBLS00001/status
+# LED control protocol
+topic read  tb/TBLS00001/led/command
+topic write tb/TBLS00001/led/ack
+topic read  tb/TBLS00001/config/command
+topic write tb/TBLS00001/config/ack
+topic write tb/TBLS00001/config/status
+
+
+user tb_backend
+
+topic read tb/+/telemetry
+topic read tb/+/status
+topic read tb/+/ack
+topic write tb/+/command
+topic read tb/+/status
+topic write tb/+/config/command
+topic read  tb/+/config/ack
+topic read  tb/+/config/status
+# LED control and acknowledgement
+topic write tb/TBLS00001/led/command
+topic read  tb/+/led/ack

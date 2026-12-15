@@ -1,0 +1,1117 @@
+# ============================================================
+# main.py
+# Raspberry Pi Pico RP2040 + SIMCom A7670C + Dual INA260
+# AWS MQTT over TLS + external LED/output + Battery/Solar telemetry
+#
+# Incoming payloads:
+# {"deviceId":"TBLS00002","commandId":"...","command":"LED_ON"}
+# {"deviceId":"TBLS00002","commandId":"...","command":"LED_OFF"}
+# {"deviceId":"TBLS00002","commandId":"...","command":"SET_CONFIG","wheelCount":30,"lubricantDuration":1}
+# ============================================================
+
+from machine import I2C, Pin, UART
+import time
+import ujson
+
+CONFIG_FILE = "config.txt"
+
+
+def load_config():
+    """Load all settings from config.txt."""
+
+    config = {
+        "MOTOR_STATE": 0,
+        "WHEEL_COUNT": 30,
+        "LUBRICANT_DURATION": 1,
+    }
+
+    try:
+        with open(CONFIG_FILE, "r") as file:
+            for line in file:
+                line = line.strip()
+
+                if "=" not in line:
+                    continue
+
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+
+                try:
+                    value = int(value)
+                except ValueError:
+                    continue
+
+                if key == "MOTOR_STATE" and value in (0, 1):
+                    config[key] = value
+
+                elif key == "WHEEL_COUNT" and 1 <= value <= 1000000:
+                    config[key] = value
+
+                elif (
+                    key == "LUBRICANT_DURATION"
+                    and 1 <= value <= 3600
+                ):
+                    config[key] = value
+
+    except OSError:
+        print("config.txt not found. Using default settings.")
+
+    return config
+
+
+def save_config():
+    """Save all settings without deleting other values."""
+
+    with open(CONFIG_FILE, "w") as file:
+        file.write("MOTOR_STATE={}\n".format(motor_state))
+        file.write("WHEEL_COUNT={}\n".format(wheel_count))
+        file.write(
+            "LUBRICANT_DURATION={}\n".format(lubricant_duration)
+        )
+
+    print("Configuration saved:")
+    print("MOTOR_STATE:", motor_state)
+    print("WHEEL_COUNT:", wheel_count)
+    print("LUBRICANT_DURATION:", lubricant_duration)
+
+
+def save_motor_state(state):
+    """Save the motor/LED state while preserving other settings."""
+
+    global motor_state
+
+    if state not in (0, 1):
+        raise ValueError("Motor state must be 0 or 1")
+
+    motor_state = state
+    save_config()
+
+
+# Load all settings when the Pico starts.
+config = load_config()
+
+motor_state = config["MOTOR_STATE"]
+wheel_count = config["WHEEL_COUNT"]
+lubricant_duration = config["LUBRICANT_DURATION"]
+
+print("Loaded MOTOR_STATE:", motor_state)
+print("Loaded WHEEL_COUNT:", wheel_count)
+print("Loaded LUBRICANT_DURATION:", lubricant_duration)
+
+# -------------------- CONFIGURATION --------------------------
+
+UART_ID = 0
+UART_BAUDRATE = 115200
+UART_TX_PIN = 0
+UART_RX_PIN = 1
+
+APN = "jionet"
+
+MQTT_HOST = (
+    "ec2-43-204-87-61.ap-south-1.compute.amazonaws.com"
+)
+MQTT_PORT = 8883
+
+# Unique ID for this physical device.
+# Each Pico must have its own ID.
+MQTT_CLIENT_ID = "TBLS00002"
+
+MQTT_USERNAME = "pico001"
+MQTT_PASSWORD = "TBLS@2#"
+
+# Build all topics from this device's ID.
+MQTT_TOPIC = "tb/{}/led/command".format(MQTT_CLIENT_ID)
+MQTT_ACK_TOPIC = "tb/{}/led/ack".format(MQTT_CLIENT_ID)
+MQTT_STATUS_TOPIC = "tb/{}/status".format(MQTT_CLIENT_ID)
+MQTT_TELEMETRY_TOPIC = "tb/{}/telemetry".format(MQTT_CLIENT_ID)
+
+MQTT_CONFIG_TOPIC = "tb/{}/config/command".format(MQTT_CLIENT_ID)
+MQTT_CONFIG_ACK_TOPIC = "tb/{}/config/ack".format(MQTT_CLIENT_ID)
+
+MQTT_AVAILABILITY_TOPIC = "tb/{}/availability".format(MQTT_CLIENT_ID)
+
+# This firmware currently controls LED_GPIO as an LED.
+# Change to "motor" only when it reports the real motor output.
+STATUS_TARGET = "led"
+CA_CERT = "isrgrootx1.pem"
+SSL_CONTEXT = 0
+
+# TEMPORARY diagnostic setting:
+# Your demonstrated successful connection used certificate
+# verification disabled. Do not retain this for production.
+# Restore 1 after verifying the broker's certificate chain.
+TLS_AUTH_MODE = 0
+
+LED_GPIO = 17
+
+# Dual INA260 I2C configuration
+BAT_ADDR = 0x40
+SOLAR_ADDR = 0x40  # Update if A0/A1 jumpers are bridged on the solar sensor
+
+REG_CURRENT = 0x01
+REG_BUS_VOLTAGE = 0x02
+REG_POWER = 0x03
+
+# TELEMETRY_INTERVAL_MS = 1000 * 10 # 10 sec
+TELEMETRY_INTERVAL_MS = 1000 * 60 # 1 min
+# -------------------- MQTT RECOVERY --------------------
+
+MQTT_KEEPALIVE_SECONDS = 60
+MAX_TELEMETRY_FAILURES = 2
+
+RECONNECT_INITIAL_DELAY = 5
+RECONNECT_MAX_DELAY = 60
+
+MAX_MQTT_RECONNECT_FAILURES = 3
+# -------------------- HARDWARE ------------------------------
+
+modem = UART(
+    UART_ID,
+    baudrate=UART_BAUDRATE,
+    tx=Pin(UART_TX_PIN),
+    rx=Pin(UART_RX_PIN),
+    timeout=1000
+)
+
+led = Pin(LED_GPIO, Pin.OUT, value=motor_state)
+
+# I2C0 for Battery (SDA = GP4, SCL = GP5)
+i2c_solar = I2C(0, scl=Pin(5), sda=Pin(4), freq=100000)
+
+# I2C1 for Solar Panel (SDA = GP6, SCL = GP7)
+i2c_bat = I2C(1, scl=Pin(7), sda=Pin(6), freq=100000)
+
+rx_buffer = b""
+connection_lost = False
+telemetry_failures = 0
+urc_tail = b""
+last_telemetry_ms = None
+
+
+# -------------------- INA260 TELEMETRY ----------------------
+
+def read_voltage(i2c_bus, addr):
+    data = i2c_bus.readfrom_mem(addr, REG_BUS_VOLTAGE, 2)
+    raw_val = (data[0] << 8) | data[1]
+    # 1.25 mV per LSB
+    return raw_val * 0.00125
+
+
+def read_current_amps(i2c_bus, addr):
+    data = i2c_bus.readfrom_mem(addr, REG_CURRENT, 2)
+    raw_val = (data[0] << 8) | data[1]
+    # Convert unsigned 16-bit to signed 16-bit (handles negative/charging current)
+    if raw_val > 32767:
+        raw_val -= 65536
+    # 1.25 mA per LSB -> divide by 1000 for Amps (0.00125 A)
+    return raw_val * 0.00125
+
+
+def read_power_watts(i2c_bus, addr):
+    data = i2c_bus.readfrom_mem(addr, REG_POWER, 2)
+    raw_val = (data[0] << 8) | data[1]
+    # 10 mW per LSB -> 0.01 W
+    return raw_val * 0.01
+
+
+def voltage_to_percentage(voltage):
+    max_v = 28.8
+    min_v = 20.0
+    if voltage >= max_v:
+        return 100.0
+    elif voltage <= min_v:
+        return 0.0
+    return ((voltage - min_v) / (max_v - min_v)) * 100.0
+
+
+def read_channel(i2c_bus, addr):
+    voltage = read_voltage(i2c_bus, addr)
+    amps = read_current_amps(i2c_bus, addr)
+    watts = read_power_watts(i2c_bus, addr)
+    return voltage, amps, amps * 1000.0, watts
+
+
+def sample_power_channels():
+    """Read battery and solar INA260 channels independently and print logs."""
+    bat_data = None
+    sol_data = None
+
+    try:
+        bat_v, bat_a, bat_ma, bat_w = read_channel(i2c_bat, BAT_ADDR)
+        bat_pct = voltage_to_percentage(bat_v)
+        bat_data = {
+            "voltageV": round(bat_v, 3),
+            "percentage": round(bat_pct, 1),
+            "currentA": round(bat_a, 3),
+            "currentMA": round(bat_ma, 1),
+            "powerW": round(bat_w, 2),
+        }
+        print(
+            f"[BAT]   V: {bat_v:.3f}V ({bat_pct:.1f}%) | "
+            f"I: {bat_a:.3f}A ({bat_ma:.1f}mA) | P: {bat_w:.2f}W"
+        )
+    except Exception as e:
+        print("Error reading Battery INA260:", e)
+
+    try:
+        sol_v, sol_a, sol_ma, sol_w = read_channel(i2c_solar, SOLAR_ADDR)
+        sol_data = {
+            "voltageV": round(sol_v, 3),
+            "currentA": round(sol_a, 3),
+            "currentMA": round(sol_ma, 1),
+            "powerW": round(sol_w, 2),
+        }
+        print(
+            f"[SOLAR] V: {sol_v:.3f}V | "
+            f"I: {sol_a:.3f}A ({sol_ma:.1f}mA) | P: {sol_w:.2f}W"
+        )
+    except Exception as e:
+        print("Error reading Solar INA260:", e)
+
+    return bat_data, sol_data
+
+
+# -------------------- UART HELPERS --------------------------
+
+def read_until(markers, timeout_ms=5000):
+    response = b""
+    started = time.ticks_ms()
+
+    while time.ticks_diff(
+        time.ticks_ms(), started
+    ) < timeout_ms:
+
+        if modem.any():
+            chunk = modem.read()
+
+            if chunk:
+                response += chunk
+
+                for marker in markers:
+                    if marker in response:
+                        print(
+                            response.decode(
+                                "utf-8", "replace"
+                            ),
+                            end=""
+                        )
+                        return response
+
+        time.sleep_ms(20)
+
+    if response:
+        print(
+            response.decode("utf-8", "replace"),
+            end=""
+        )
+
+    return response
+
+
+def drain_uart(duration_ms=300):
+    started = time.ticks_ms()
+
+    while time.ticks_diff(
+        time.ticks_ms(), started
+    ) < duration_ms:
+
+        if modem.any():
+            data = modem.read()
+
+            if data:
+                print(
+                    data.decode("utf-8", "replace"),
+                    end=""
+                )
+
+        time.sleep_ms(20)
+
+
+def send_at(command, timeout_ms=5000, quiet=False):
+    if not quiet:
+        print("\n\n>>", command)
+
+    modem.write((command + "\r\n").encode())
+
+    response = read_until(
+        [b"OK\r\n", b"ERROR\r\n", b"+CME ERROR:"],
+        timeout_ms
+    )
+
+    succeeded = (
+        b"OK" in response
+        and b"ERROR" not in response
+    )
+
+    if not quiet and not response:
+        print("No modem response.")
+
+    return succeeded
+
+
+def send_topic_data(command, topic):
+    # The modem prompts for the topic contents after this command.
+    print("\n\n>>", command)
+    modem.write((command + "\r\n").encode())
+
+    response = read_until(
+        [b">", b"ERROR\r\n", b"+CME ERROR:"],
+        10000
+    )
+
+    if b">" not in response or b"ERROR" in response:
+        raise RuntimeError(
+            "Modem did not request MQTT topic data"
+        )
+
+    # Send the exact topic bytes, without adding CR/LF.
+    print("Sending topic:", topic.decode())
+    modem.write(topic)
+
+    response = read_until(
+        [b"OK\r\n", b"ERROR\r\n", b"+CME ERROR:"],
+        10000
+    )
+
+    if b"OK" not in response or b"ERROR" in response:
+        raise RuntimeError(
+            "Modem rejected the MQTT topic"
+        )
+
+
+def send_mqtt_field(command, data):
+    """Send a topic or payload using the modem's data prompt."""
+    data = data.encode() if isinstance(data, str) else data
+
+    print("\n>>", command)
+    modem.write((command + "\r\n").encode())
+
+    response = read_until(
+        [b">", b"ERROR\r\n", b"+CME ERROR:"],
+        10000
+    )
+
+    if b">" not in response or b"ERROR" in response:
+        raise RuntimeError("MQTT data prompt failed")
+
+    modem.write(data)
+
+    response = read_until(
+        [b"OK\r\n", b"ERROR\r\n", b"+CME ERROR:"],
+        10000
+    )
+
+    if b"OK" not in response or b"ERROR" in response:
+        raise RuntimeError("MQTT topic/payload rejected")
+
+
+def publish_device_status(state):
+    """
+    Publish the current device state to MQTT.
+    Retain the latest status so a new subscriber can receive it.
+    """
+    topic = MQTT_STATUS_TOPIC.encode()
+
+    payload = ujson.dumps({
+        "deviceId": MQTT_CLIENT_ID,
+        "target": STATUS_TARGET,
+        "state": state
+    }).encode()
+
+    send_mqtt_field(
+        "AT+CMQTTTOPIC=0," + str(len(topic)),
+        topic
+    )
+
+    send_mqtt_field(
+        "AT+CMQTTPAYLOAD=0," + str(len(payload)),
+        payload
+    )
+
+    modem.write(b"AT+CMQTTPUB=0,1,60,1\r\n")
+
+    response = read_until(
+        [
+            b"+CMQTTPUB:",
+            b"ERROR\r\n",
+            b"+CME ERROR:"
+        ],
+        30000
+    )
+
+    if b"+CMQTTPUB: 0,0" not in response:
+        raise RuntimeError("Failed to publish device status")
+
+    print("Device status published:", state)
+
+
+def publish_device_ack(state, command_id):
+    """Publish the acknowledgement for the matching command."""
+    topic = MQTT_ACK_TOPIC.encode()
+
+    payload = ujson.dumps({
+        "deviceId": MQTT_CLIENT_ID,
+        "commandId": command_id,
+        "state": state,
+        "status": "confirmed"
+    }).encode()
+
+    send_mqtt_field(
+        "AT+CMQTTTOPIC=0," + str(len(topic)),
+        topic
+    )
+
+    send_mqtt_field(
+        "AT+CMQTTPAYLOAD=0," + str(len(payload)),
+        payload
+    )
+
+    print("\n>> AT+CMQTTPUB=0,1,60,0")
+    modem.write(b"AT+CMQTTPUB=0,1,60,0\r\n")
+
+    response = read_until(
+        [
+            b"+CMQTTPUB:",
+            b"ERROR\r\n",
+            b"+CME ERROR:"
+        ],
+        30000
+    )
+
+    if b"+CMQTTPUB: 0,0" not in response:
+        raise RuntimeError("MQTT acknowledgement publish failed")
+
+    print("Device acknowledgement published:", state, command_id)
+
+
+def publish_config_ack(command_id, status, message=None):
+    """Publish configuration save confirmation to MQTT."""
+    topic = MQTT_CONFIG_ACK_TOPIC.encode()
+
+    payload_data = {
+        "deviceId": MQTT_CLIENT_ID,
+        "commandId": command_id,
+        "status": status,
+        "wheelCount": wheel_count,
+        "lubricantDuration": lubricant_duration,
+    }
+
+    if message:
+        payload_data["message"] = message
+
+    payload = ujson.dumps(payload_data).encode()
+
+    send_mqtt_field(
+        "AT+CMQTTTOPIC=0," + str(len(topic)),
+        topic
+    )
+
+    send_mqtt_field(
+        "AT+CMQTTPAYLOAD=0," + str(len(payload)),
+        payload
+    )
+
+    modem.write(b"AT+CMQTTPUB=0,1,60,0\r\n")
+
+    response = read_until(
+        [
+            b"+CMQTTPUB:",
+            b"ERROR\r\n",
+            b"+CME ERROR:"
+        ],
+        30000
+    )
+
+    if b"+CMQTTPUB: 0,0" not in response:
+        raise RuntimeError("Configuration acknowledgement failed")
+
+    print("Configuration acknowledgement:", status, command_id)
+
+
+def publish_device_availability(status):
+    """Publish whether the device is online or offline."""
+    if status not in ("online", "offline"):
+        raise ValueError("Invalid availability status")
+
+    topic = MQTT_AVAILABILITY_TOPIC.encode()
+
+    payload = ujson.dumps({
+        "deviceId": MQTT_CLIENT_ID,
+        "status": status
+    }).encode()
+
+    send_mqtt_field(
+        "AT+CMQTTTOPIC=0," + str(len(topic)),
+        topic
+    )
+
+    send_mqtt_field(
+        "AT+CMQTTPAYLOAD=0," + str(len(payload)),
+        payload
+    )
+
+    modem.write(b"AT+CMQTTPUB=0,1,60,0\r\n")
+
+    response = read_until(
+        [
+            b"+CMQTTPUB:",
+            b"ERROR\r\n",
+            b"+CME ERROR:"
+        ],
+        30000
+    )
+
+    if b"+CMQTTPUB: 0,0" not in response:
+        raise RuntimeError("Availability publish failed")
+
+    print("Device availability published:", status)
+
+
+def publish_telemetry(bat_data, sol_data):
+    """Publish battery and solar INA260 telemetry to MQTT."""
+    if bat_data is None and sol_data is None:
+        return
+
+    topic = MQTT_TELEMETRY_TOPIC.encode()
+
+    payload_obj = {
+        "deviceId": MQTT_CLIENT_ID,
+    }
+    if bat_data is not None:
+        payload_obj["battery"] = bat_data
+    if sol_data is not None:
+        payload_obj["solar"] = sol_data
+
+    payload = ujson.dumps(payload_obj).encode()
+
+    send_mqtt_field(
+        "AT+CMQTTTOPIC=0," + str(len(topic)),
+        topic
+    )
+
+    send_mqtt_field(
+        "AT+CMQTTPAYLOAD=0," + str(len(payload)),
+        payload
+    )
+
+    modem.write(b"AT+CMQTTPUB=0,1,60,0\r\n")
+
+    response = read_until(
+        [
+            b"+CMQTTPUB:",
+            b"ERROR\r\n",
+            b"+CME ERROR:"
+        ],
+        30000
+    )
+
+    if b"+CMQTTPUB: 0,0" not in response:
+        raise RuntimeError("Failed to publish telemetry")
+
+    print("Telemetry published to:", MQTT_TELEMETRY_TOPIC)
+
+
+# -------------------- MQTT CONNECTION -----------------------
+
+def reset_mqtt():
+    send_at("AT+CMQTTDISC=0", 3000, quiet=True)
+    time.sleep_ms(200)
+
+    drain_uart(200)
+
+    send_at("AT+CMQTTREL=0", 3000, quiet=True)
+    time.sleep_ms(200)
+
+    send_at("AT+CMQTTSTOP", 5000, quiet=True)
+    time.sleep(1)
+
+
+def get_registration_status():
+    """Return the current CEREG status, or None if unreadable."""
+    modem.write(b"AT+CEREG?\r\n")
+
+    response = read_until(
+        [b"OK\r\n", b"ERROR\r\n", b"+CME ERROR:"],
+        5000
+    )
+
+    marker = b"+CEREG:"
+    if marker not in response:
+        return None
+
+    try:
+        line = response.rsplit(marker, 1)[1]
+        line = line.split(b"\r", 1)[0].strip()
+        fields = [item.strip() for item in line.split(b",")]
+
+        return int(fields[1]) if len(fields) >= 2 else int(fields[0])
+
+    except Exception:
+        return None
+
+
+def ensure_cellular_registered():
+    """Initialize Jio LTE and wait until the SIM registers."""
+
+    print("\n========== CELLULAR INITIALIZATION ==========")
+
+    if not send_at("AT+CEREG=2", 5000):
+        raise RuntimeError("Failed to enable registration reporting")
+
+    if not send_at(
+        'AT+CGDCONT=1,"IPV4V6","jionet"', 8000
+    ):
+        raise RuntimeError("Failed to configure Jio APN")
+
+    if not send_at(
+        'AT+CGDCONT=2,"IPV4V6","ims"', 8000
+    ):
+        raise RuntimeError("Failed to configure IMS context")
+
+    status = get_registration_status()
+
+    if status in (1, 5):
+        print("Cellular network already registered:", status)
+        return
+
+    if not send_at("AT+CNMP=38", 10000):
+        raise RuntimeError("Failed to select LTE mode")
+
+    if not send_at("AT+CFUN=0", 10000):
+        raise RuntimeError("Failed to disable radio temporarily")
+
+    time.sleep(1)
+
+    if not send_at("AT+CFUN=1", 15000):
+        raise RuntimeError("Failed to restore radio functionality")
+
+    time.sleep(8)
+
+    if not send_at("AT+COPS=0", 60000):
+        raise RuntimeError("Failed to enable automatic operator selection")
+
+    print("Waiting for cellular registration...")
+
+    start = time.ticks_ms()
+    timeout_ms = 180000
+
+    while time.ticks_diff(time.ticks_ms(), start) < timeout_ms:
+        status = get_registration_status()
+        print("Cellular registration status:", status)
+
+        if status in (1, 5):
+            print("Cellular registration successful.")
+            return
+
+        time.sleep(5)
+
+    raise RuntimeError(
+        "Cellular registration timed out. "
+        "Check Jio service, SIM authorization and antenna."
+    )
+
+
+def connect_to_broker():
+    global connection_lost
+
+    connection_lost = False
+
+    if not send_at("AT", 5000):
+        raise RuntimeError(
+            "No response from A7670C. Check UART wiring."
+        )
+
+    send_at("ATE0", 3000)
+    send_at("AT+CMEE=2", 3000)
+
+    reset_mqtt()
+    ensure_cellular_registered()
+
+    if not send_at(
+        'AT+CSSLCFG="sslversion",0,4'
+    ):
+        raise RuntimeError("Failed to configure TLS version")
+
+    if not send_at(
+        'AT+CSSLCFG="authmode",1,'
+        + str(TLS_AUTH_MODE)
+    ):
+        raise RuntimeError("Failed to configure TLS authentication")
+
+    if not send_at(
+        'AT+CSSLCFG="cacert",0,"'
+        + CA_CERT + '"'
+    ):
+        raise RuntimeError("Failed to configure CA certificate")
+
+    if not send_at(
+        'AT+CSSLCFG="enableSNI",0,1'
+    ):
+        raise RuntimeError("Failed to enable SNI")
+
+    if not send_at("AT+CMQTTSTART", 15000):
+        raise RuntimeError("MQTT service failed to start")
+
+    time.sleep(1)
+    drain_uart(300)
+
+    if not send_at(
+        'AT+CMQTTACCQ=0,"'
+        + MQTT_CLIENT_ID + '",1',
+        8000
+    ):
+        raise RuntimeError("Failed to acquire MQTT client")
+
+    if not send_at(
+        "AT+CMQTTSSLCFG=0,"
+        + str(SSL_CONTEXT),
+        8000
+    ):
+        raise RuntimeError("Failed to assign TLS context")
+
+    will_topic = MQTT_AVAILABILITY_TOPIC.encode()
+
+    send_topic_data(
+        "AT+CMQTTWILLTOPIC=0," + str(len(will_topic)),
+        will_topic
+    )
+
+    will_payload = ujson.dumps({
+        "deviceId": MQTT_CLIENT_ID,
+        "status": "offline"
+    }).encode()
+
+    send_mqtt_field(
+        "AT+CMQTTWILLMSG=0,"
+        + str(len(will_payload))
+        + ",1",
+        will_payload
+    )
+
+    print("MQTT Last Will configured: offline")
+
+    broker_url = (
+        "tcp://" + MQTT_HOST + ":" + str(MQTT_PORT)
+    )
+
+    command = (
+        'AT+CMQTTCONNECT=0,"'
+        + broker_url
+        + '",10,1,"'
+        + MQTT_USERNAME
+        + '","'
+        + MQTT_PASSWORD
+        + '"'
+    )
+
+    print("\n\n>>", command.split(',"')[0] + ',[credentials hidden]')
+
+    modem.write((command + "\r\n").encode())
+
+    response = read_until(
+        [
+            b"+CMQTTCONNECT:",
+            b"ERROR\r\n",
+            b"+CME ERROR:"
+        ],
+        120000
+    )
+
+    if b"+CMQTTCONNECT:" not in response:
+        raise RuntimeError(
+            "No MQTT connection result received"
+        )
+
+    try:
+        result = response.split(
+            b"+CMQTTCONNECT:", 1
+        )[1].splitlines()[0]
+
+        status = int(result.split(b",")[-1].strip())
+
+    except Exception:
+        raise RuntimeError(
+            "Could not parse MQTT connection result"
+        )
+
+    if status != 0:
+        raise RuntimeError(
+            "Broker rejected MQTT connection, code "
+            + str(status)
+        )
+
+    print("\nMQTT broker connected successfully.")
+
+    try:
+        publish_device_availability("online")
+    except Exception as error:
+        print("Failed to publish online status:", error)
+
+    topic = MQTT_TOPIC.encode()
+
+    command = (
+        "AT+CMQTTSUBTOPIC=0,"
+        + str(len(topic))
+        + ",2"
+    )
+
+    send_topic_data(command, topic)
+
+    print("\n\n>> AT+CMQTTSUB=0,0")
+    modem.write(b"AT+CMQTTSUB=0,0\r\n")
+
+    response = read_until(
+        [
+            b"+CMQTTSUB:",
+            b"ERROR\r\n",
+            b"+CME ERROR:"
+        ],
+        15000
+    )
+
+    if (
+        b"+CMQTTSUB: 0,0" not in response
+        and b"+CMQTTSUB:0,0" not in response
+    ):
+        raise RuntimeError(
+            "MQTT topic subscription failed"
+        )
+
+    print("\nSubscribed to:", MQTT_TOPIC)
+
+    config_topic = MQTT_CONFIG_TOPIC.encode()
+
+    command = (
+        "AT+CMQTTSUBTOPIC=0,"
+        + str(len(config_topic))
+        + ",2"
+    )
+
+    send_topic_data(command, config_topic)
+
+    modem.write(b"AT+CMQTTSUB=0,0\r\n")
+
+    response = read_until(
+        [
+            b"+CMQTTSUB:",
+            b"ERROR\r\n",
+            b"+CME ERROR:"
+        ],
+        15000
+    )
+
+    if (
+        b"+CMQTTSUB: 0,0" not in response
+        and b"+CMQTTSUB:0,0" not in response
+    ):
+        raise RuntimeError(
+            "Configuration topic subscription failed"
+        )
+
+    print("Subscribed to:", MQTT_CONFIG_TOPIC)
+
+    current_state = "ON" if motor_state == 1 else "OFF"
+
+    try:
+        publish_device_status(current_state)
+    except Exception as error:
+        print("Failed to publish initial device status:", error)
+
+    print("Waiting for LED commands and publishing power telemetry...")
+
+
+# -------------------- COMMAND & TELEMETRY LOOP --------------
+
+def poll_mqtt():
+    global rx_buffer
+    global connection_lost
+    global motor_state
+    global wheel_count
+    global lubricant_duration
+
+    if not modem.any():
+        return
+
+    chunk = modem.read()
+
+    if not chunk:
+        return
+
+    rx_buffer += chunk
+
+    if (
+        b"+CMQTTCONNLOST:" in rx_buffer
+        or b"+CMQTTNONET" in rx_buffer
+    ):
+        print("\nMQTT connection lost.")
+        rx_buffer = b""
+        connection_lost = True
+        return
+
+    start = rx_buffer.find(b"{")
+    end = (
+        rx_buffer.find(b"}", start + 1)
+        if start >= 0
+        else -1
+    )
+
+    if start >= 0 and end > start:
+        raw_payload = rx_buffer[start:end + 1]
+        rx_buffer = b""
+
+        try:
+            message = ujson.loads(raw_payload.decode("utf-8"))
+        except Exception as error:
+            print("Invalid MQTT command:", error)
+            return
+
+        device_id = message.get("deviceId")
+        command_id = message.get("commandId")
+        command = message.get("command")
+
+        if device_id != MQTT_CLIENT_ID:
+            print("Ignoring command for another device.")
+            return
+
+        if not isinstance(command_id, str) or not command_id:
+            print("Ignoring command without commandId.")
+            return
+
+        if command == "SET_CONFIG":
+            new_wheel_count = message.get("wheelCount")
+            new_duration = message.get("lubricantDuration")
+
+            if (
+                type(new_wheel_count) is not int
+                or not 1 <= new_wheel_count <= 1000000
+                or type(new_duration) is not int
+                or not 1 <= new_duration <= 3600
+            ):
+                print("Invalid configuration values.")
+
+                try:
+                    publish_config_ack(
+                        command_id,
+                        "failed",
+                        "Invalid configuration values"
+                    )
+                except Exception as error:
+                    print("Failed to publish config acknowledgement:", error)
+
+                return
+
+            previous_wheel_count = wheel_count
+            previous_duration = lubricant_duration
+
+            wheel_count = new_wheel_count
+            lubricant_duration = new_duration
+
+            try:
+                save_config()
+
+            except Exception as error:
+                wheel_count = previous_wheel_count
+                lubricant_duration = previous_duration
+
+                print("Failed to save configuration:", error)
+
+                try:
+                    publish_config_ack(
+                        command_id,
+                        "failed",
+                        "Could not save config.txt"
+                    )
+                except Exception as ack_error:
+                    print("Failed to publish config acknowledgement:", ack_error)
+
+                return
+
+            print("Configuration updated successfully.")
+            print("Wheel count:", wheel_count)
+            print("Lubricant duration:", lubricant_duration)
+
+            try:
+                publish_config_ack(command_id, "confirmed")
+            except Exception as error:
+                print("Failed to publish config acknowledgement:", error)
+
+            return
+
+        elif command == "LED_ON":
+            led.value(1)
+            save_motor_state(1)
+            state = "ON"
+
+        elif command == "LED_OFF":
+            led.value(0)
+            save_motor_state(0)
+            state = "OFF"
+
+        else:
+            print("Unknown MQTT command:", command)
+            return
+
+        print("LED output applied:", state)
+        print("Command ID:", command_id)
+
+        try:
+            publish_device_status(state)
+        except Exception as error:
+            print("Failed to publish device status:", error)
+
+        try:
+            publish_device_ack(state, command_id)
+        except Exception as error:
+            print("Failed to publish acknowledgement:", error)
+
+    elif b"+CMQTTRXEND:" in rx_buffer:
+        rx_buffer = b""
+
+    elif len(rx_buffer) > 1024:
+        rx_buffer = rx_buffer[-256:]
+
+
+def poll_telemetry():
+    global last_telemetry_ms
+
+    now = time.ticks_ms()
+    if last_telemetry_ms is not None and time.ticks_diff(now, last_telemetry_ms) < TELEMETRY_INTERVAL_MS:
+        return
+
+    last_telemetry_ms = now
+    bat_data, sol_data = sample_power_channels()
+    print("-" * 60)
+
+    try:
+        publish_telemetry(bat_data, sol_data)
+    except Exception as error:
+        print("Telemetry publish warning:", error)
+
+
+# -------------------- AUTOMATIC STARTUP ---------------------
+
+print("\nPico booted.")
+print("Waiting for A7670C modem...")
+time.sleep(8)
+
+while True:
+    try:
+        connect_to_broker()
+        last_telemetry_ms = None
+
+        while True:
+            poll_mqtt()
+            poll_telemetry()
+
+            if connection_lost:
+                raise RuntimeError(
+                    "MQTT link lost; reconnecting"
+                )
+
+            time.sleep_ms(20)
+
+    except Exception as error:
+        print("\n\nERROR:", error)
+        print("Retrying MQTT setup in 10 seconds...")
+        time.sleep(10)
