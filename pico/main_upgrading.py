@@ -274,6 +274,27 @@ def sample_power_channels():
 
 # -------------------- UART HELPERS --------------------------
 
+def inspect_modem_notifications(data):
+    global connection_lost
+    global urc_tail
+
+    if not data:
+        return
+
+    combined = urc_tail + data
+
+    if (
+        b"+CMQTTCONNLOST:" in combined
+        or b"+CMQTTNONET" in combined
+    ):
+        print("[MQTT] Connection lost notification received.")
+
+        connection_lost = True
+        urc_tail = b""
+        return
+
+    urc_tail = combined[-64:]
+    
 def read_until(markers, timeout_ms=5000):
     response = b""
     started = time.ticks_ms()
@@ -286,10 +307,25 @@ def read_until(markers, timeout_ms=5000):
             chunk = modem.read()
 
             if chunk:
+                inspect_modem_notifications(chunk)
                 response += chunk
 
                 for marker in markers:
-                    if marker in response:
+                    marker_position = response.find(marker)
+
+                    if marker_position == -1:
+                        continue
+
+                    if marker.startswith(b"+"):
+                        line_end = response.find(
+                            b"\n",
+                            marker_position + len(marker)
+                        )
+
+                        if line_end == -1:
+                            continue
+
+                    if marker_position >= 0:
                         print(
                             response.decode(
                                 "utf-8", "replace"
@@ -320,6 +356,8 @@ def drain_uart(duration_ms=300):
             data = modem.read()
 
             if data:
+                inspect_modem_notifications(data)
+
                 print(
                     data.decode("utf-8", "replace"),
                     end=""
@@ -712,8 +750,30 @@ def ensure_cellular_registered():
     )
 
 
+def recover_cellular_network():
+
+    print("[RECOVERY] Restarting cellular radio...")
+
+    reset_mqtt()
+
+    if not send_at("AT+CFUN=0", 15000):
+        raise RuntimeError("Failed to disable radio")
+
+    time.sleep(3)
+
+    if not send_at("AT+CFUN=1", 15000):
+        raise RuntimeError("Failed to enable radio")
+
+    time.sleep(10)
+
+    ensure_cellular_registered()
+
+    print("[RECOVERY] Cellular network restored.")
+    
+    
 def connect_to_broker():
     global connection_lost
+    global urc_tail
 
     connection_lost = False
 
@@ -727,6 +787,10 @@ def connect_to_broker():
 
     reset_mqtt()
     ensure_cellular_registered()
+    
+    # Ignore notifications from the previous MQTT session.
+    connection_lost = False
+    urc_tail = b""
 
     if not send_at(
         'AT+CSSLCFG="sslversion",0,4'
@@ -734,8 +798,10 @@ def connect_to_broker():
         raise RuntimeError("Failed to configure TLS version")
 
     if not send_at(
-        'AT+CSSLCFG="authmode",1,'
-        + str(TLS_AUTH_MODE)
+    'AT+CSSLCFG="authmode",'
+    + str(SSL_CONTEXT)
+    + ','
+    + str(TLS_AUTH_MODE)
     ):
         raise RuntimeError("Failed to configure TLS authentication")
 
@@ -798,7 +864,9 @@ def connect_to_broker():
     command = (
         'AT+CMQTTCONNECT=0,"'
         + broker_url
-        + '",10,1,"'
+        + '",'
+        + str(MQTT_KEEPALIVE_SECONDS)
+        + ',1,"'
         + MQTT_USERNAME
         + '","'
         + MQTT_PASSWORD
@@ -842,11 +910,6 @@ def connect_to_broker():
         )
 
     print("\nMQTT broker connected successfully.")
-
-    try:
-        publish_device_availability("online")
-    except Exception as error:
-        print("Failed to publish online status:", error)
 
     topic = MQTT_TOPIC.encode()
 
@@ -917,7 +980,10 @@ def connect_to_broker():
         publish_device_status(current_state)
     except Exception as error:
         print("Failed to publish initial device status:", error)
+        
+    publish_device_availability("online")
 
+    print("[MQTT] Device online and ready.")
     print("Waiting for LED commands and publishing power telemetry...")
 
 
@@ -938,16 +1004,14 @@ def poll_mqtt():
     if not chunk:
         return
 
-    rx_buffer += chunk
 
-    if (
-        b"+CMQTTCONNLOST:" in rx_buffer
-        or b"+CMQTTNONET" in rx_buffer
-    ):
-        print("\nMQTT connection lost.")
+    inspect_modem_notifications(chunk)
+
+    if connection_lost:
         rx_buffer = b""
-        connection_lost = True
         return
+
+    rx_buffer += chunk
 
     start = rx_buffer.find(b"{")
     end = (
@@ -1074,44 +1138,133 @@ def poll_mqtt():
 
 def poll_telemetry():
     global last_telemetry_ms
+    global telemetry_failures
+    global connection_lost
 
     now = time.ticks_ms()
-    if last_telemetry_ms is not None and time.ticks_diff(now, last_telemetry_ms) < TELEMETRY_INTERVAL_MS:
+
+    if (
+        last_telemetry_ms is not None
+        and time.ticks_diff(
+            now, last_telemetry_ms
+        ) < TELEMETRY_INTERVAL_MS
+    ):
         return
 
     last_telemetry_ms = now
+
     bat_data, sol_data = sample_power_channels()
+
     print("-" * 60)
+
+    if bat_data is None and sol_data is None:
+        print("[SENSOR] No valid readings.")
+        return
 
     try:
         publish_telemetry(bat_data, sol_data)
-    except Exception as error:
-        print("Telemetry publish warning:", error)
 
+        telemetry_failures = 0
+
+        print("[MQTT] Telemetry published successfully.")
+
+    except Exception as error:
+
+        telemetry_failures += 1
+
+        print("[MQTT] Telemetry failed:", error)
+
+        print(
+            "[MQTT] Consecutive failures:",
+            telemetry_failures
+        )
+
+        if telemetry_failures >= MAX_TELEMETRY_FAILURES:
+
+            print("[MQTT] Reconnection required.")
+
+            connection_lost = True
 
 # -------------------- AUTOMATIC STARTUP ---------------------
 
 print("\nPico booted.")
 print("Waiting for A7670C modem...")
+
 time.sleep(8)
 
+reconnect_attempts = 0
+reconnect_delay = RECONNECT_INITIAL_DELAY
+
 while True:
+
     try:
+
+        connection_lost = False
+        rx_buffer = b""
+        urc_tail = b""
+
+        print("\n========== MQTT SETUP ==========")
+
+        if reconnect_attempts >= MAX_MQTT_RECONNECT_FAILURES:
+
+            recover_cellular_network()
+
+            reconnect_attempts = 0
+
         connect_to_broker()
+
+        if connection_lost:
+            raise RuntimeError("MQTT lost during setup")
+
         last_telemetry_ms = None
+        telemetry_failures = 0
+
+        print("[SYSTEM] Device operational.")
+
+        connected_since = time.ticks_ms()
 
         while True:
+
             poll_mqtt()
+
+            if connection_lost:
+                raise RuntimeError("MQTT connection lost")
+
             poll_telemetry()
 
             if connection_lost:
-                raise RuntimeError(
-                    "MQTT link lost; reconnecting"
-                )
+                raise RuntimeError("MQTT telemetry failure")
+
+            # Reset retry counters only after five minutes
+            # of stable operation.
+            if time.ticks_diff(
+                time.ticks_ms(), connected_since
+            ) >= 300000:
+
+                reconnect_attempts = 0
+                reconnect_delay = RECONNECT_INITIAL_DELAY
 
             time.sleep_ms(20)
 
     except Exception as error:
-        print("\n\nERROR:", error)
-        print("Retrying MQTT setup in 10 seconds...")
-        time.sleep(10)
+
+        reconnect_attempts += 1
+
+        print("\n========== CONNECTION ERROR ==========")
+
+        print("[ERROR]", error)
+
+        print("[RECOVERY] Attempt:", reconnect_attempts)
+
+        print(
+            "[RECOVERY] Retrying in",
+            reconnect_delay,
+            "seconds"
+        )
+
+        time.sleep(reconnect_delay)
+
+        reconnect_delay = min(
+            reconnect_delay * 2,
+            RECONNECT_MAX_DELAY
+        )
