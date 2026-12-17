@@ -128,6 +128,7 @@ MQTT_TELEMETRY_TOPIC = "tb/{}/telemetry".format(MQTT_CLIENT_ID)
 
 MQTT_CONFIG_TOPIC = "tb/{}/config/command".format(MQTT_CLIENT_ID)
 MQTT_CONFIG_ACK_TOPIC = "tb/{}/config/ack".format(MQTT_CLIENT_ID)
+MQTT_CONFIG_STATUS_TOPIC = "tb/{}/config/status".format(MQTT_CLIENT_ID)
 
 MQTT_AVAILABILITY_TOPIC = "tb/{}/availability".format(MQTT_CLIENT_ID)
 
@@ -506,7 +507,7 @@ def publish_device_ack(state, command_id):
     )
 
     print("\n>> AT+CMQTTPUB=0,1,60,0")
-    modem.write(b"AT+CMQTTPUB=0,1,60,0\r\n")
+    modem.write(b"AT+CMQTTPUB=0,1,60,1\r\n")
 
     response = read_until(
         [
@@ -566,6 +567,50 @@ def publish_config_ack(command_id, status, message=None):
 
     print("Configuration acknowledgement:", status, command_id)
 
+def publish_config_status():
+    """Report the actual configuration stored on the Pico."""
+
+    topic = MQTT_CONFIG_STATUS_TOPIC.encode()
+
+    payload = ujson.dumps({
+        "deviceId": MQTT_CLIENT_ID,
+        "wheelCount": wheel_count,
+        "lubricantDuration": lubricant_duration
+    }).encode()
+
+    send_mqtt_field(
+        "AT+CMQTTTOPIC=0," + str(len(topic)),
+        topic
+    )
+
+    send_mqtt_field(
+        "AT+CMQTTPAYLOAD=0," + str(len(payload)),
+        payload
+    )
+
+    # QoS 1, timeout 60 seconds, retained message
+    modem.write(b"AT+CMQTTPUB=0,1,60,1\r\n")
+
+    response = read_until(
+        [
+            b"+CMQTTPUB:",
+            b"ERROR\r\n",
+            b"+CME ERROR:"
+        ],
+        65000
+    )
+
+    if (
+        b"+CMQTTPUB: 0,0" not in response
+        and b"+CMQTTPUB:0,0" not in response
+    ):
+        raise RuntimeError(
+            "Failed to publish configuration status"
+        )
+
+    print("[CONFIG] Configuration published successfully.")
+    print("[CONFIG] Wheel count:", wheel_count)
+    print("[CONFIG] Lubricant duration:", lubricant_duration)
 
 def publish_device_availability(status):
     """Publish whether the device is online or offline."""
@@ -980,11 +1025,16 @@ def connect_to_broker():
         publish_device_status(current_state)
     except Exception as error:
         print("Failed to publish initial device status:", error)
-        
+
+    # Synchronize actual configuration with backend.
+    publish_config_status()
+
+    # Mark device online after initialization.
     publish_device_availability("online")
 
     print("[MQTT] Device online and ready.")
     print("Waiting for LED commands and publishing power telemetry...")
+
 
 
 # -------------------- COMMAND & TELEMETRY LOOP --------------
@@ -1099,7 +1149,15 @@ def poll_mqtt():
                 publish_config_ack(command_id, "confirmed")
             except Exception as error:
                 print("Failed to publish config acknowledgement:", error)
-
+                connection_lost = True
+                return
+            
+            try:
+                publish_config_status()
+            except Exception as error:
+                print("Failed to publish configuration status:", error)
+                connection_lost = True
+            
             return
 
         elif command == "LED_ON":
