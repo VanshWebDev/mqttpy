@@ -468,7 +468,7 @@ def publish_device_status(state):
         payload
     )
 
-    modem.write(b"AT+CMQTTPUB=0,1,60,1\r\n")
+    modem.write(b"AT+CMQTTPUB=0,1,15,1\r\n")
 
     response = read_until(
         [
@@ -476,10 +476,13 @@ def publish_device_status(state):
             b"ERROR\r\n",
             b"+CME ERROR:"
         ],
-        30000
+        20000
     )
 
-    if b"+CMQTTPUB: 0,0" not in response:
+    if (
+        b"+CMQTTPUB: 0,0" not in response
+        and b"+CMQTTPUB:0,0" not in response
+    ):
         raise RuntimeError("Failed to publish device status")
 
     print("Device status published:", state)
@@ -506,8 +509,8 @@ def publish_device_ack(state, command_id):
         payload
     )
 
-    print("\n>> AT+CMQTTPUB=0,1,60,0")
-    modem.write(b"AT+CMQTTPUB=0,1,60,1\r\n")
+    print("\n>> AT+CMQTTPUB=0,1,15,0")
+    modem.write(b"AT+CMQTTPUB=0,1,15,0\r\n")
 
     response = read_until(
         [
@@ -515,10 +518,13 @@ def publish_device_ack(state, command_id):
             b"ERROR\r\n",
             b"+CME ERROR:"
         ],
-        30000
+        20000
     )
 
-    if b"+CMQTTPUB: 0,0" not in response:
+    if (
+        b"+CMQTTPUB: 0,0" not in response
+        and b"+CMQTTPUB:0,0" not in response
+    ):
         raise RuntimeError("MQTT acknowledgement publish failed")
 
     print("Device acknowledgement published:", state, command_id)
@@ -551,7 +557,7 @@ def publish_config_ack(command_id, status, message=None):
         payload
     )
 
-    modem.write(b"AT+CMQTTPUB=0,1,60,0\r\n")
+    modem.write(b"AT+CMQTTPUB=0,1,15,0\r\n")
 
     response = read_until(
         [
@@ -559,10 +565,13 @@ def publish_config_ack(command_id, status, message=None):
             b"ERROR\r\n",
             b"+CME ERROR:"
         ],
-        30000
+        20000
     )
 
-    if b"+CMQTTPUB: 0,0" not in response:
+    if (
+        b"+CMQTTPUB: 0,0" not in response
+        and b"+CMQTTPUB:0,0" not in response
+    ):
         raise RuntimeError("Configuration acknowledgement failed")
 
     print("Configuration acknowledgement:", status, command_id)
@@ -588,8 +597,8 @@ def publish_config_status():
         payload
     )
 
-    # QoS 1, timeout 60 seconds, retained message
-    modem.write(b"AT+CMQTTPUB=0,1,60,1\r\n")
+    # QoS 1, timeout 15 seconds, retained message
+    modem.write(b"AT+CMQTTPUB=0,1,15,1\r\n")
 
     response = read_until(
         [
@@ -597,7 +606,7 @@ def publish_config_status():
             b"ERROR\r\n",
             b"+CME ERROR:"
         ],
-        65000
+        20000
     )
 
     if (
@@ -634,7 +643,7 @@ def publish_device_availability(status):
         payload
     )
 
-    modem.write(b"AT+CMQTTPUB=0,1,60,0\r\n")
+    modem.write(b"AT+CMQTTPUB=0,1,15,0\r\n")
 
     response = read_until(
         [
@@ -642,10 +651,13 @@ def publish_device_availability(status):
             b"ERROR\r\n",
             b"+CME ERROR:"
         ],
-        30000
+        20000
     )
 
-    if b"+CMQTTPUB: 0,0" not in response:
+    if (
+        b"+CMQTTPUB: 0,0" not in response
+        and b"+CMQTTPUB:0,0" not in response
+    ):
         raise RuntimeError("Availability publish failed")
 
     print("Device availability published:", status)
@@ -678,7 +690,7 @@ def publish_telemetry(bat_data, sol_data):
         payload
     )
 
-    modem.write(b"AT+CMQTTPUB=0,1,60,0\r\n")
+    modem.write(b"AT+CMQTTPUB=0,1,15,0\r\n")
 
     response = read_until(
         [
@@ -686,10 +698,13 @@ def publish_telemetry(bat_data, sol_data):
             b"ERROR\r\n",
             b"+CME ERROR:"
         ],
-        30000
+        20000
     )
 
-    if b"+CMQTTPUB: 0,0" not in response:
+    if (
+        b"+CMQTTPUB: 0,0" not in response
+        and b"+CMQTTPUB:0,0" not in response
+    ):
         raise RuntimeError("Failed to publish telemetry")
 
     print("Telemetry published to:", MQTT_TELEMETRY_TOPIC)
@@ -1178,14 +1193,27 @@ def poll_mqtt():
         print("Command ID:", command_id)
 
         try:
+            started = time.ticks_ms()
+        
+            publish_device_ack(state, command_id)
+        
+            elapsed = time.ticks_diff(
+                time.ticks_ms(), started
+            )
+        
+            print("[PERFORMANCE] ACK publish:", elapsed, "ms")
+            print("[PERFORMANCE] ACK publish:", elapsed / 1000, "seconds")
+        
+        except Exception as error:
+            print("Failed to publish acknowledgement:", error)
+            connection_lost = True
+            return
+        
+        try:
             publish_device_status(state)
         except Exception as error:
             print("Failed to publish device status:", error)
-
-        try:
-            publish_device_ack(state, command_id)
-        except Exception as error:
-            print("Failed to publish acknowledgement:", error)
+            connection_lost = True
 
     elif b"+CMQTTRXEND:" in rx_buffer:
         rx_buffer = b""
