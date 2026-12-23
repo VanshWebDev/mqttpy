@@ -664,10 +664,8 @@ def publish_device_availability(status):
 
 
 def publish_telemetry(bat_data, sol_data):
-    """Publish battery and solar INA260 telemetry to MQTT."""
-    if bat_data is None and sol_data is None:
-        return
-
+    """Publish telemetry even when both sensors fail."""
+    
     topic = MQTT_TELEMETRY_TOPIC.encode()
 
     payload_obj = {
@@ -1244,8 +1242,8 @@ def poll_telemetry():
     print("-" * 60)
 
     if bat_data is None and sol_data is None:
-        print("[SENSOR] No valid readings.")
-        return
+        print("[SENSOR] Both INA260 sensors unavailable.")
+        print("[SENSOR] Publishing telemetry for health monitoring.")
 
     try:
         publish_telemetry(bat_data, sol_data)
