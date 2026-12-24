@@ -12,6 +12,7 @@
 from machine import I2C, Pin, UART
 import time
 import ujson
+from wheel_counter import WheelCounter
 
 CONFIG_FILE = "config.txt"
 
@@ -125,6 +126,7 @@ MQTT_TOPIC = "tb/{}/led/command".format(MQTT_CLIENT_ID)
 MQTT_ACK_TOPIC = "tb/{}/led/ack".format(MQTT_CLIENT_ID)
 MQTT_STATUS_TOPIC = "tb/{}/status".format(MQTT_CLIENT_ID)
 MQTT_TELEMETRY_TOPIC = "tb/{}/telemetry".format(MQTT_CLIENT_ID)
+MQTT_PROXIMITY_TOPIC = "tb/{}/proximity".format(MQTT_CLIENT_ID)
 
 MQTT_CONFIG_TOPIC = "tb/{}/config/command".format(MQTT_CLIENT_ID)
 MQTT_CONFIG_ACK_TOPIC = "tb/{}/config/ack".format(MQTT_CLIENT_ID)
@@ -175,7 +177,9 @@ modem = UART(
     timeout=1000
 )
 
-led = Pin(LED_GPIO, Pin.OUT, value=motor_state)
+motor_state = 0
+
+led = Pin(LED_GPIO, Pin.OUT, value=0)
 
 # I2C0 for Battery (SDA = GP4, SCL = GP5)
 i2c_solar = I2C(0, scl=Pin(5), sda=Pin(4), freq=100000)
@@ -708,6 +712,48 @@ def publish_telemetry(bat_data, sol_data):
     print("Telemetry published to:", MQTT_TELEMETRY_TOPIC)
 
 
+def publish_proximity(data):
+
+    topic = MQTT_PROXIMITY_TOPIC.encode()
+
+    payload_obj = {
+        "deviceId": MQTT_CLIENT_ID
+    }
+    
+    payload_obj.update(data)
+
+    payload = ujson.dumps(payload_obj).encode()
+
+    send_mqtt_field(
+        "AT+CMQTTTOPIC=0," + str(len(topic)),
+        topic
+    )
+
+    send_mqtt_field(
+        "AT+CMQTTPAYLOAD=0," + str(len(payload)),
+        payload
+    )
+
+    modem.write(b"AT+CMQTTPUB=0,1,15,0\r\n")
+
+    response = read_until(
+        [
+            b"+CMQTTPUB:",
+            b"ERROR\r\n",
+            b"+CME ERROR:"
+        ],
+        20000
+    )
+
+    if (
+        b"+CMQTTPUB: 0,0" not in response
+        and b"+CMQTTPUB:0,0" not in response
+    ):
+        raise RuntimeError(
+            "Failed to publish proximity data"
+        )
+
+    print("[PROXIMITY] Published:", payload_obj)
 # -------------------- MQTT CONNECTION -----------------------
 
 def reset_mqtt():
@@ -1032,7 +1078,10 @@ def connect_to_broker():
 
     print("Subscribed to:", MQTT_CONFIG_TOPIC)
 
-    current_state = "ON" if motor_state == 1 else "OFF"
+    current_state = (
+    "ON" if wheel_monitor.motor_state == 1
+    else "OFF"
+    )
 
     try:
         publish_device_status(current_state)
@@ -1153,7 +1202,11 @@ def poll_mqtt():
                     print("Failed to publish config acknowledgement:", ack_error)
 
                 return
-
+            
+            wheel_monitor.update_config(
+                wheel_count,
+                lubricant_duration
+            )
             print("Configuration updated successfully.")
             print("Wheel count:", wheel_count)
             print("Lubricant duration:", lubricant_duration)
@@ -1174,12 +1227,12 @@ def poll_mqtt():
             return
 
         elif command == "LED_ON":
-            led.value(1)
+            wheel_monitor.manual_control(1)
             save_motor_state(1)
             state = "ON"
-
+        
         elif command == "LED_OFF":
-            led.value(0)
+            wheel_monitor.manual_control(0)
             save_motor_state(0)
             state = "OFF"
 
@@ -1269,13 +1322,83 @@ def poll_telemetry():
 
             connection_lost = True
 
+PROXIMITY_RETRY_MS = 5000
+
+last_proximity_attempt = None
+
+
+def poll_proximity():
+
+    global last_proximity_attempt
+
+    data = wheel_monitor.get_pending_event()
+
+    # No completed lubrication cycle.
+    if data is None:
+        return
+
+    now = time.ticks_ms()
+
+    if last_proximity_attempt is not None:
+
+        if time.ticks_diff(
+            now,
+            last_proximity_attempt
+        ) < PROXIMITY_RETRY_MS:
+
+            return
+
+    try:
+
+        publish_proximity(data)
+
+        # Remove the event only after successful publishing.
+        wheel_monitor.confirm_published()
+
+        last_proximity_attempt = None
+
+    except Exception as error:
+
+        last_proximity_attempt = time.ticks_ms()
+
+        print(
+            "[PROXIMITY] Publish failed:",
+            error
+        )
+
 # -------------------- AUTOMATIC STARTUP ---------------------
 
 print("\nPico booted.")
 print("Waiting for A7670C modem...")
 
 time.sleep(8)
+wheel_monitor = WheelCounter(
+    motor_pin=led,
+    threshold=wheel_count,
+    duration=lubricant_duration
+)
 
+print("[PROXIMITY] Threshold:", wheel_monitor.threshold)
+
+last_debug_count = -1
+
+def debug_wheel_count():
+
+    global last_debug_count
+
+    count = wheel_monitor.wheel_count
+
+    if count != last_debug_count:
+
+        print(
+            "[PROXIMITY] Wheel count:",
+            count,
+            "/",
+            wheel_monitor.threshold
+        )
+
+        last_debug_count = count
+        
 reconnect_attempts = 0
 reconnect_delay = RECONNECT_INITIAL_DELAY
 
@@ -1302,13 +1425,18 @@ while True:
 
         last_telemetry_ms = None
         telemetry_failures = 0
+        last_proximity_attempt = None
+        last_proximity_publish = None
+        last_proximity_signature = None
 
         print("[SYSTEM] Device operational.")
 
         connected_since = time.ticks_ms()
 
         while True:
-
+            
+            debug_wheel_count()
+            
             poll_mqtt()
 
             if connection_lost:
@@ -1318,6 +1446,11 @@ while True:
 
             if connection_lost:
                 raise RuntimeError("MQTT telemetry failure")
+
+            poll_proximity()
+            
+            if connection_lost:
+                raise RuntimeError("MQTT connection lost")
 
             # Reset retry counters only after five minutes
             # of stable operation.
@@ -1329,6 +1462,10 @@ while True:
                 reconnect_delay = RECONNECT_INITIAL_DELAY
 
             time.sleep_ms(20)
+            
+    except KeyboardInterrupt:
+        wheel_monitor.shutdown()
+        raise
 
     except Exception as error:
 

@@ -19,12 +19,9 @@ CHECK (
         'canOffLubricatorMotor',
         'canConfigureDevice',
         'canSeeDeviceAvailabilityHistory',
-        'canSeeDeviceHealth'
-    ]::text[]
+        'canSeeDeviceHealth',
+        'canSeeLubricantHistory'
+    ]::TEXT[]
 );
 
 COMMIT;
-
-
--- use this query to add more permissions
-
