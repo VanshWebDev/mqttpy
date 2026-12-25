@@ -13,6 +13,7 @@ from machine import I2C, Pin, UART
 import time
 import ujson
 from wheel_counter import WheelCounter
+from motor_health import MotorHealthMonitor
 
 CONFIG_FILE = "config.txt"
 
@@ -113,10 +114,11 @@ MQTT_HOST = (
     "ec2-43-204-87-61.ap-south-1.compute.amazonaws.com"
 )
 MQTT_PORT = 8883
+motor_health_monitor = None
 
 # Unique ID for this physical device.
 # Each Pico must have its own ID.
-MQTT_CLIENT_ID = "TBLS00002"
+MQTT_CLIENT_ID = "TBLS00001"
 
 MQTT_USERNAME = "pico001"
 MQTT_PASSWORD = "TBLS@2#"
@@ -127,6 +129,7 @@ MQTT_ACK_TOPIC = "tb/{}/led/ack".format(MQTT_CLIENT_ID)
 MQTT_STATUS_TOPIC = "tb/{}/status".format(MQTT_CLIENT_ID)
 MQTT_TELEMETRY_TOPIC = "tb/{}/telemetry".format(MQTT_CLIENT_ID)
 MQTT_PROXIMITY_TOPIC = "tb/{}/proximity".format(MQTT_CLIENT_ID)
+MQTT_MOTOR_HEALTH_TOPIC = "tb/{}/motor/health".format(MQTT_CLIENT_ID)
 
 MQTT_CONFIG_TOPIC = "tb/{}/config/command".format(MQTT_CLIENT_ID)
 MQTT_CONFIG_ACK_TOPIC = "tb/{}/config/ack".format(MQTT_CLIENT_ID)
@@ -212,6 +215,18 @@ def read_current_amps(i2c_bus, addr):
     # 1.25 mA per LSB -> divide by 1000 for Amps (0.00125 A)
     return raw_val * 0.00125
 
+def poll_motor_health():
+
+    if motor_health_monitor is None:
+        return
+
+    try:
+
+        motor_health_monitor.poll()
+
+    except Exception as error:
+
+        print("[MOTOR HEALTH ERROR]", error)
 
 def read_power_watts(i2c_bus, addr):
     data = i2c_bus.readfrom_mem(addr, REG_POWER, 2)
@@ -307,9 +322,13 @@ def read_until(markers, timeout_ms=5000):
     while time.ticks_diff(
         time.ticks_ms(), started
     ) < timeout_ms:
+        
+        poll_motor_health()
 
-        if modem.any():
-            chunk = modem.read()
+        available = modem.any()
+        
+        if available:
+            chunk = modem.read(available)
 
             if chunk:
                 inspect_modem_notifications(chunk)
@@ -356,9 +375,13 @@ def drain_uart(duration_ms=300):
     while time.ticks_diff(
         time.ticks_ms(), started
     ) < duration_ms:
+        
+        poll_motor_health()
 
-        if modem.any():
-            data = modem.read()
+        available = modem.any()
+        
+        if available:
+            data = modem.read(available)
 
             if data:
                 inspect_modem_notifications(data)
@@ -424,10 +447,11 @@ def send_topic_data(command, topic):
 
 
 def send_mqtt_field(command, data):
-    """Send a topic or payload using the modem's data prompt."""
+
     data = data.encode() if isinstance(data, str) else data
 
     print("\n>>", command)
+
     modem.write((command + "\r\n").encode())
 
     response = read_until(
@@ -436,9 +460,39 @@ def send_mqtt_field(command, data):
     )
 
     if b">" not in response or b"ERROR" in response:
+
         raise RuntimeError("MQTT data prompt failed")
 
-    modem.write(data)
+    # Send larger payloads in smaller chunks.
+    chunk_size = 64 if len(data) > 256 else len(data)
+
+    offset = 0
+
+    if len(data) > 256:
+        monitored_sleep_ms(20)
+
+    while offset < len(data):
+
+        chunk = data[offset:offset + chunk_size]
+
+        written = modem.write(chunk)
+
+        if not written:
+
+            raise RuntimeError("UART data transmission failed")
+
+        offset += written
+
+        if offset < len(data):
+
+            monitored_sleep_ms(20)
+
+    print(
+        "[UART] Bytes written:",
+        offset,
+        "/",
+        len(data)
+    )
 
     response = read_until(
         [b"OK\r\n", b"ERROR\r\n", b"+CME ERROR:"],
@@ -446,8 +500,10 @@ def send_mqtt_field(command, data):
     )
 
     if b"OK" not in response or b"ERROR" in response:
-        raise RuntimeError("MQTT topic/payload rejected")
 
+        print("[UART] Raw response:", repr(response))
+
+        raise RuntimeError("MQTT topic/payload rejected")
 
 def publish_device_status(state):
     """
@@ -754,19 +810,76 @@ def publish_proximity(data):
         )
 
     print("[PROXIMITY] Published:", payload_obj)
+
+def publish_motor_health(data):
+
+    topic = MQTT_MOTOR_HEALTH_TOPIC.encode()
+
+    payload_obj = {
+        "deviceId": MQTT_CLIENT_ID
+    }
+
+    payload_obj.update(data)
+
+    payload = ujson.dumps(payload_obj).encode()
+
+    send_mqtt_field(
+        "AT+CMQTTTOPIC=0," + str(len(topic)),
+        topic
+    )
+
+    send_mqtt_field(
+        "AT+CMQTTPAYLOAD=0," + str(len(payload)),
+        payload
+    )
+
+    # QoS 1, timeout 15 seconds, non-retained.
+    modem.write(b"AT+CMQTTPUB=0,1,15,0\r\n")
+
+    response = read_until(
+        [
+            b"+CMQTTPUB:",
+            b"ERROR\r\n",
+            b"+CME ERROR:"
+        ],
+        20000
+    )
+
+    if (
+        b"+CMQTTPUB: 0,0" not in response
+        and b"+CMQTTPUB:0,0" not in response
+    ):
+
+        raise RuntimeError(
+            "Failed to publish motor health"
+        )
+
+    print("[MOTOR HEALTH] Published:", payload_obj)
+
+def monitored_sleep_ms(duration_ms):
+
+    started = time.ticks_ms()
+
+    while time.ticks_diff(
+        time.ticks_ms(), started
+    ) < duration_ms:
+
+        poll_motor_health()
+
+        time.sleep_ms(20)
 # -------------------- MQTT CONNECTION -----------------------
 
 def reset_mqtt():
     send_at("AT+CMQTTDISC=0", 3000, quiet=True)
-    time.sleep_ms(200)
+    monitored_sleep_ms(200)
 
     drain_uart(200)
 
     send_at("AT+CMQTTREL=0", 3000, quiet=True)
-    time.sleep_ms(200)
+    monitored_sleep_ms(200)
 
     send_at("AT+CMQTTSTOP", 5000, quiet=True)
-    time.sleep(1)
+    monitored_sleep_ms(1000)
 
 
 def get_registration_status():
@@ -823,12 +936,12 @@ def ensure_cellular_registered():
     if not send_at("AT+CFUN=0", 10000):
         raise RuntimeError("Failed to disable radio temporarily")
 
-    time.sleep(1)
+    monitored_sleep_ms(1000)
 
     if not send_at("AT+CFUN=1", 15000):
         raise RuntimeError("Failed to restore radio functionality")
 
-    time.sleep(8)
+    monitored_sleep_ms(8000)
 
     if not send_at("AT+COPS=0", 60000):
         raise RuntimeError("Failed to enable automatic operator selection")
@@ -846,7 +959,7 @@ def ensure_cellular_registered():
             print("Cellular registration successful.")
             return
 
-        time.sleep(5)
+        monitored_sleep_ms(5000)
 
     raise RuntimeError(
         "Cellular registration timed out. "
@@ -863,12 +976,12 @@ def recover_cellular_network():
     if not send_at("AT+CFUN=0", 15000):
         raise RuntimeError("Failed to disable radio")
 
-    time.sleep(3)
+    monitored_sleep_ms(3000)
 
     if not send_at("AT+CFUN=1", 15000):
         raise RuntimeError("Failed to enable radio")
 
-    time.sleep(10)
+    monitored_sleep_ms(10000)
 
     ensure_cellular_registered()
 
@@ -923,7 +1036,7 @@ def connect_to_broker():
     if not send_at("AT+CMQTTSTART", 15000):
         raise RuntimeError("MQTT service failed to start")
 
-    time.sleep(1)
+    monitored_sleep_ms(1000)
     drain_uart(300)
 
     if not send_at(
@@ -1108,11 +1221,13 @@ def poll_mqtt():
     global wheel_count
     global lubricant_duration
 
-    if not modem.any():
+    available = modem.any()
+    
+    if not available:
         return
-
-    chunk = modem.read()
-
+    
+    chunk = modem.read(available)
+    
     if not chunk:
         return
 
@@ -1366,6 +1481,53 @@ def poll_proximity():
             error
         )
 
+MOTOR_HEALTH_RETRY_MS = 5000
+
+last_motor_health_attempt = None
+
+
+def poll_motor_health_publish():
+
+    global last_motor_health_attempt
+    global connection_lost
+
+    data = motor_health_monitor.get_pending_result()
+
+    if data is None:
+        return
+
+    now = time.ticks_ms()
+
+    if last_motor_health_attempt is not None:
+
+        if time.ticks_diff(
+            now,
+            last_motor_health_attempt
+        ) < MOTOR_HEALTH_RETRY_MS:
+
+            return
+
+    try:
+
+        publish_motor_health(data)
+
+        motor_health_monitor.confirm_published(
+            data["eventId"]
+        )
+
+        last_motor_health_attempt = None
+
+    except Exception as error:
+    
+        last_motor_health_attempt = time.ticks_ms()
+    
+        print(
+            "[MOTOR HEALTH] Publish failed:",
+            error
+        )
+    
+        # Request MQTT recovery before sending more messages.
+        connection_lost = True
 # -------------------- AUTOMATIC STARTUP ---------------------
 
 print("\nPico booted.")
@@ -1377,6 +1539,16 @@ wheel_monitor = WheelCounter(
     threshold=wheel_count,
     duration=lubricant_duration
 )
+
+motor_health_monitor = MotorHealthMonitor(
+    read_current=lambda: read_current_amps(
+        i2c_bat,
+        BAT_ADDR
+    ),
+    get_motor_snapshot=wheel_monitor.get_motor_snapshot
+)
+
+print("[MOTOR HEALTH] Monitoring initialized")
 
 print("[PROXIMITY] Threshold:", wheel_monitor.threshold)
 
@@ -1435,6 +1607,8 @@ while True:
 
         while True:
             
+            poll_motor_health()
+            
             debug_wheel_count()
             
             poll_mqtt()
@@ -1452,6 +1626,11 @@ while True:
             if connection_lost:
                 raise RuntimeError("MQTT connection lost")
 
+            poll_motor_health_publish()
+            
+            if connection_lost:
+                raise RuntimeError("MQTT connection lost")
+            
             # Reset retry counters only after five minutes
             # of stable operation.
             if time.ticks_diff(
@@ -1483,7 +1662,7 @@ while True:
             "seconds"
         )
 
-        time.sleep(reconnect_delay)
+        monitored_sleep_ms(reconnect_delay * 1000)
 
         reconnect_delay = min(
             reconnect_delay * 2,

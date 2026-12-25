@@ -23,6 +23,15 @@ class WheelCounter:
 
         self.wheel_count = 0
         self.motor_state = 0
+        
+        self.motor_run_id = 0
+        self.motor_started_at = 0
+        self.motor_source = 0
+        
+        # Motor source:
+        # 0 = None
+        # 1 = Proximity
+        # 2 = Manual
 
         self.auto_running = False
         self.auto_enabled = True
@@ -162,8 +171,17 @@ class WheelCounter:
 
             self.auto_running = True
             self.motor_state = 1
-
+            
             self.motor.on()
+            
+            # Record automatic motor activation.
+            self.motor_started_at = now
+            self.motor_source = 1
+            
+            if self.motor_run_id >= MAX_SEQUENCE:
+                self.motor_run_id = 0
+            
+            self.motor_run_id += 1
 
     # Read the next completed lubrication event.
     def get_pending_event(self):
@@ -235,17 +253,25 @@ class WheelCounter:
     
         try:
     
-            # Cancel any running automatic cycle.
-            self.auto_running = False
+            was_off = self.motor_state == 0
     
-            # Reset wheel count.
+            self.auto_running = False
             self.wheel_count = 0
     
-            # Apply the manual motor command.
             self.motor.value(state)
             self.motor_state = state
     
-            # Pause automatic operation during manual ON.
+            # Record a new physical motor activation.
+            if state == 1 and was_off:
+    
+                self.motor_started_at = time.ticks_ms()
+                self.motor_source = 2
+    
+                if self.motor_run_id >= MAX_SEQUENCE:
+                    self.motor_run_id = 0
+    
+                self.motor_run_id += 1
+    
             # Resume automatic operation after manual OFF.
             self.auto_enabled = (state == 0)
     
@@ -283,3 +309,19 @@ class WheelCounter:
             enable_irq(irq_state)
 
         self.timer.deinit()
+
+    def get_motor_snapshot(self):
+    
+        irq_state = disable_irq()
+    
+        try:
+    
+            run_id = self.motor_run_id
+            state = self.motor_state
+            started_at = self.motor_started_at
+            source = self.motor_source
+    
+        finally:
+            enable_irq(irq_state)
+    
+        return run_id, state, started_at, source
